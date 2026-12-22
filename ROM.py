@@ -1,7 +1,8 @@
 __all__ = [
     "ROM_Full_Data", 
     "ROM_Full_Data_Forcing",
-    "ROM_Partial_Data"
+    "ROM_Partial_Data",
+    "ROM_Partial_Data_Forcing"
 ]
 
 import abc
@@ -331,4 +332,100 @@ class ROM_Partial_Data(abc.ABC):
     def lstsq(A, b):
         X = np.linalg.pinv(A, rcond=self.rcond)@b
         return X
+
+
+class ROM_Partial_Data_Forcing(ROM_Partial_Data):
+    # Partial Data problems with forcing. G is the resolved forcing at the midpoints and
+    # GTilde the unresolved forcing on the time grid (None for zero unresolved forcing).
+    # Without regularization: local problems solved in sequence, R[..., n] holds
+    # R_{n+1/2} + dt/2 K_0 and K[..., n] holds K_n for n >= 1 (K[..., 0] = 0).
+    # With regularization: R[..., n] holds R_{n+1/2} and K[..., n] holds K_n, with penalties
+    # regR ||R_{n+1/2} - R_{n-1/2}||^2 and regK ||K_n - K_{n-1}||^2.
+
+    def __init__(self, Phi, PhiTilde, PhiD, G, GTilde, dt):
+        super().__init__(Phi, PhiTilde, PhiD, dt)
+        self.G = G
+        self.GTilde = GTilde
+        self.PhiD = PhiD - G
+
+    def W0(self):
+        if self.GTilde is None:
+            return self.PhiTilde[..., 0]
+        return self.PhiTilde[..., 0] + self.dt/2 * self.GTilde[..., 0]
+
+    def solveRKB(self):
+        R = np.zeros((self.d, self.d, self.PhiD.shape[-1]))
+        K = np.zeros((self.d, self.d, self.PhiD.shape[-1]))
+        B = np.zeros((self.d, self.dTilde, self.PhiD.shape[-1]))
+        W0 = self.W0()
+
+        for n in range(self.Nt-1):
+            Z = self.PhiD[..., n].copy()
+            for k in range(1, n):
+                Z += -self.dt * self.PhiHalf[..., k] @ K[..., n-k].T
+            if self.GTilde is not None:
+                for k in range(1, n+1):
+                    Z += -self.dt * self.GTilde[..., k] @ B[..., n-k].T
+            if n == 0:
+                F = np.hstack((self.PhiHalf[..., 0], W0))
+                X = np.linalg.lstsq(F, Z, rcond=None)[0]
+                R[..., 0], B[..., 0] = X[:self.d,:].T, X[self.d:,:].T
+            else:
+                F = np.hstack((self.PhiHalf[..., n], self.dt*self.PhiHalf[..., 0], W0))
+                X = np.linalg.lstsq(F, Z, rcond=None)[0]
+                R[..., n], K[..., n], B[..., n] = X[:self.d,:].T, X[self.d:2*self.d,:].T, X[2*self.d:,:].T
+        return R, K, B
+
+    def solveRKBReg(self, regR, regK):
+        R = np.zeros((self.d, self.d, self.PhiD.shape[-1]))
+        K = np.zeros((self.d, self.d, self.PhiD.shape[-1]))
+        B = np.zeros((self.d, self.dTilde, self.PhiD.shape[-1]))
+        W0 = self.W0()
+        sR, sK = np.sqrt(regR), np.sqrt(regK)
+
+        I    = np.eye(self.d)
+        Zp   = np.zeros_like(self.Phi[..., 0])
+        Zt   = np.zeros_like(W0)
+        Zdd  = np.zeros((self.d, self.d))
+        Zddt = np.zeros((self.d, self.dTilde))
+        GT1  = Zt if self.GTilde is None else self.dt * self.GTilde[..., 1]
+
+        # n = 0, 1 solved together; unknowns R_{1/2}, K_0, B_0, R_{3/2}, K_1, B_1
+        F1 = np.hstack((self.PhiHalf[..., 0], self.dt/2*self.PhiHalf[..., 0], W0, Zp, Zp, Zt))
+        F2 = np.hstack((Zp, self.dt/2*self.PhiHalf[..., 1], GT1, self.PhiHalf[..., 1], self.dt*self.PhiHalf[..., 0], W0))
+        F3 = np.hstack((-sR*I, Zdd, Zddt, sR*I, Zdd, Zddt))
+        F4 = np.hstack((Zdd, -sK*I, Zddt, Zdd, sK*I, Zddt))
+        F  = np.vstack((F1, F2, F3, F4))
+        Z  = np.vstack((self.PhiD[..., 0], self.PhiD[..., 1], Zdd, Zdd))
+        X  = np.linalg.lstsq(F, Z, rcond=None)[0]
+
+        d, dT = self.d, self.dTilde
+        R[..., 0], K[..., 0], B[..., 0] = X[:d,:].T, X[d:2*d,:].T, X[2*d:2*d+dT,:].T
+        R[..., 1], K[..., 1], B[..., 1] = X[2*d+dT:3*d+dT,:].T, X[3*d+dT:4*d+dT,:].T, X[4*d+dT:,:].T
+
+        # n > 1; unknowns R_{n+1/2}, K_n, B_n
+        for n in range(2, self.Nt-1):
+            Z = self.PhiD[..., n] - self.dt/2 * self.PhiHalf[..., n] @ K[..., 0].T
+            for k in range(1, n):
+                Z += -self.dt * self.PhiHalf[..., k] @ K[..., n-k].T
+            if self.GTilde is not None:
+                for k in range(1, n+1):
+                    Z += -self.dt * self.GTilde[..., k] @ B[..., n-k].T
+            F1 = np.hstack((self.PhiHalf[..., n], self.dt*self.PhiHalf[..., 0], W0))
+            F2 = np.hstack((sR*I, Zdd, Zddt))
+            F3 = np.hstack((Zdd, sK*I, Zddt))
+            F  = np.vstack((F1, F2, F3))
+            Z  = np.vstack((Z, sR*R[..., n-1].T, sK*K[..., n-1].T))
+            X  = np.linalg.lstsq(F, Z, rcond=None)[0]
+            R[..., n], K[..., n], B[..., n] = X[:d,:].T, X[d:2*d,:].T, X[2*d:,:].T
+        return R, K, B
+
+    def train(self, regR=None, regK=None):
+        if regR is None and regK is None:
+            self.R, self.K, self.B = self.solveRKB()
+        else:
+            self.R, self.K, self.B = self.solveRKBReg(regR or 0, regK or 0)
+
+    # Same time-stepping as ROM_Full_Data_Forcing
+    solve = ROM_Full_Data_Forcing.solve
     
